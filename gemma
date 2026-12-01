@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""gemma - talk to the shared Gemma 4 26B gateway from your terminal.
+
+  gemma "explain kubernetes in 3 lines"
+  git diff | gemma "review this diff"
+  gemma chat
+  gemma login            # save URL + key to ~/.config/gemma/config.json
+
+Settings come from GEMMA_API_URL / GEMMA_API_KEY, or the config file.
+Python 3.8+ standard library only.
+"""
+import argparse
+import getpass
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gemma"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+NOTICE_FILE = CONFIG_DIR / "notice-accepted"
+MAX_HISTORY_CHARS = 200_000  # stay under the gateway's 256 KB body limit
+
+NOTICE = """\
+Before you start: this gateway uses free-tier model APIs (Google AI Studio,
+OpenRouter). Prompts may be logged by those providers and used to improve their
+products. Do NOT send confidential, client, patient (PHI) or personal data.
+The gateway itself stores only usage counts, never your prompts.
+"""
+
+
+class GatewayError(Exception):
+    pass
+
+
+def die(msg, code=1):
+    print(f"gemma: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    cfg = {}
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text())
+        except ValueError:
+            die(f"{CONFIG_FILE} is not valid JSON; run `gemma login` again")
+    url = os.environ.get("GEMMA_API_URL") or cfg.get("url")
+    key = os.environ.get("GEMMA_API_KEY") or cfg.get("key")
+    if not url or not key:
+        die("not configured. Run `gemma login` or set GEMMA_API_URL and GEMMA_API_KEY.")
+    return url.rstrip("/"), key
+
+
+def login():
+    url = input("Gateway URL (e.g. https://gemma-gateway.<you>.workers.dev): ").strip().rstrip("/")
+    key = getpass.getpass("Your API key (gk_...): ").strip()
+    if not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        die("URL must start with https:// (or http://localhost for testing)")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"url": url, "key": key}, f)
+    print(f"Saved to {CONFIG_FILE} (readable only by you).")
+
+
+def ensure_notice():
+    if NOTICE_FILE.exists():
+        return
+    print(NOTICE, file=sys.stderr)
+    if sys.stdin.isatty():
+        input("Press Enter to accept and continue (Ctrl-C to quit)... ")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    NOTICE_FILE.write_text("accepted\n")
+
+
+def request(url, key, messages, args, stream):
+    body = {"messages": messages, "stream": stream}
+    if args.temperature is not None:
+        body["temperature"] = args.temperature
+    if args.max_tokens is not None:
+        body["max_tokens"] = args.max_tokens
+    req = urllib.request.Request(
+        f"{url}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}", "User-Agent": "gemma-cli/1"},
+        method="POST",
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=180)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("message") or str(e)
+        except ValueError:
+            msg = str(e)
+        raise GatewayError(f"{e.code}: {msg}")
+    except urllib.error.URLError as e:
+        raise GatewayError(f"cannot reach gateway at {url}: {e.reason}")
+
+
+def complete(url, key, messages, args, out=sys.stdout):
+    """Send messages, print the reply as it arrives, return the full reply text."""
+    stream = not args.no_stream
+    resp = request(url, key, messages, args, stream)
+    if not stream:
+        data = json.loads(resp.read().decode())
+        text = data["choices"][0]["message"].get("content") or ""
+        out.write(text + "\n")
+        return text
+    parts = []
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if chunk.get("error"):
+            raise GatewayError(f"stream error: {chunk['error'].get('message', chunk['error'])}")
+        for choice in chunk.get("choices") or []:
+            delta = (choice.get("delta") or {}).get("content")
+            if delta:
+                parts.append(delta)
+                out.write(delta)
+                out.flush()
+    out.write("\n")
+    return "".join(parts)
+
+
+def trim(messages):
+    """Drop the oldest non-system turns until the history fits."""
+    while len(json.dumps(messages)) > MAX_HISTORY_CHARS and len(messages) > 2:
+        idx = 1 if messages[0]["role"] == "system" else 0
+        del messages[idx]
+    return messages
+
+
+def chat(url, key, args):
+    messages = [{"role": "system", "content": args.system}] if args.system else []
+    print("gemma chat - /reset clears history, /exit or Ctrl-D quits.", file=sys.stderr)
+    while True:
+        try:
+            line = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not line:
+            continue
+        if line in ("/exit", "/quit"):
+            return
+        if line == "/reset":
+            messages = messages[:1] if args.system else []
+            print("(history cleared)", file=sys.stderr)
+            continue
+        messages.append({"role": "user", "content": line})
+        trim(messages)
+        try:
+            reply = complete(url, key, messages, args)
+        except KeyboardInterrupt:
+            print("\n(interrupted)", file=sys.stderr)
+            messages.pop()
+            continue
+        except GatewayError as e:
+            print(f"\ngemma: {e}", file=sys.stderr)
+            messages.pop()
+            continue
+        messages.append({"role": "assistant", "content": reply})
+
+
+def main():
+    p = argparse.ArgumentParser(prog="gemma", description="Ask the shared Gemma 4 26B gateway.")
+    p.add_argument("prompt", nargs="*", help="prompt text, or 'chat' / 'login'")
+    p.add_argument("-s", "--system", help="system instruction")
+    p.add_argument("-t", "--temperature", type=float)
+    p.add_argument("-m", "--max-tokens", type=int)
+    p.add_argument("--no-stream", action="store_true", help="wait for the whole reply")
+    args = p.parse_args()
+
+    if args.prompt == ["login"]:
+        return login()
+
+    url, key = load_config()
+    ensure_notice()
+
+    if args.prompt == ["chat"]:
+        return chat(url, key, args)
+
+    prompt = " ".join(args.prompt).strip()
+    piped = "" if sys.stdin.isatty() else sys.stdin.read()
+    content = f"{prompt}\n\n{piped}".strip() if piped else prompt
+    if not content:
+        p.print_usage(sys.stderr)
+        die('give a prompt, e.g. gemma "hello", or pipe input in')
+
+    messages = [{"role": "system", "content": args.system}] if args.system else []
+    messages.append({"role": "user", "content": content})
+    try:
+        complete(url, key, messages, args)
+    except GatewayError as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
