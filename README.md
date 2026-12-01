@@ -1,6 +1,6 @@
 # gemma CLI
 
-Terminal client for a shared Gemma 4 26B gateway. One Python 3 file, no
+Terminal client for a shared, self-hosted Gemma 4 26B gateway. One Python 3 file, no
 dependencies (Python 3.8+, macOS/Linux).
 
 ## Install
@@ -26,13 +26,16 @@ gemma chat                 # multi-turn; /reset clears history, /exit quits
 gemma --no-stream -t 0.2 "Give me a regex for ISO dates"
 ```
 
-Limits: 5 requests per minute and 100 per day per person; the gateway tells you
-when a limit resets.
+Limits: 5 requests per minute and 50 per day per person; the gateway tells you
+when a limit resets. The model runs on free Kaggle GPUs and sleeps after 30 idle
+minutes, so the first request after a quiet spell prints "Starting the model on
+Kaggle..." and waits (usually 2-5 minutes) before answering.
 
 **Do not send confidential, client, patient (PHI) or personal data.** The model
-runs on free-tier APIs whose providers may log prompts.
+runs on third-party cloud GPUs (Kaggle) reached through an ngrok tunnel.
 
 ## Admin
 
-`gemma-admin` (same repo) manages users; it needs `GEMMA_API_URL` and
+`gemma-admin` (same repo) manages users and the Kaggle session (`add`, `revoke`,
+`list`, `usage`, `status`, `up`, `down`); it needs `GEMMA_API_URL` and
 `GEMMA_ADMIN_KEY`. See the gateway README.

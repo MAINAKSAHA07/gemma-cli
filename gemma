@@ -14,6 +14,7 @@ import getpass
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,15 +25,21 @@ NOTICE_FILE = CONFIG_DIR / "notice-accepted"
 MAX_HISTORY_CHARS = 200_000  # stay under the gateway's 256 KB body limit
 
 NOTICE = """\
-Before you start: this gateway uses free-tier model APIs (Google AI Studio,
-OpenRouter). Prompts may be logged by those providers and used to improve their
-products. Do NOT send confidential, client, patient (PHI) or personal data.
-The gateway itself stores only usage counts, never your prompts.
+Before you start: this assistant runs Gemma 4 26B on a self-hosted GPU session
+(Kaggle notebooks, reached through an ngrok tunnel). The gateway stores only
+usage counts, never your prompts, but these are third-party cloud machines. Do NOT send confidential, client,
+patient (PHI) or personal data.
 """
 
 
 class GatewayError(Exception):
-    pass
+    def __init__(self, msg, kind=None):
+        super().__init__(msg)
+        self.kind = kind
+
+
+WAKE_KINDS = ("model_starting", "model_stopping", "model_offline")
+WAIT_LIMIT = 50 * 60  # Kaggle may queue GPU sessions for a while
 
 
 def die(msg, code=1):
@@ -89,21 +96,58 @@ def request(url, key, messages, args, stream):
         method="POST",
     )
     try:
-        return urllib.request.urlopen(req, timeout=180)
+        return urllib.request.urlopen(req, timeout=300)
     except urllib.error.HTTPError as e:
+        kind = None
         try:
-            msg = json.loads(e.read().decode()).get("error", {}).get("message") or str(e)
+            err = json.loads(e.read().decode()).get("error", {})
+            msg, kind = err.get("message") or str(e), err.get("type")
         except ValueError:
             msg = str(e)
-        raise GatewayError(f"{e.code}: {msg}")
+        raise GatewayError(f"{e.code}: {msg}", kind)
     except urllib.error.URLError as e:
         raise GatewayError(f"cannot reach gateway at {url}: {e.reason}")
+
+
+def phase(url, key):
+    req = urllib.request.Request(f"{url}/v1/status", headers={"Authorization": f"Bearer {key}", "User-Agent": "gemma-cli/1"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode()).get("phase")
+
+
+def send(url, key, messages, args, stream):
+    """Send a request; if the model is asleep on Kaggle, wait for it to start and retry."""
+    waited_since = None
+    while True:
+        try:
+            return request(url, key, messages, args, stream)
+        except GatewayError as e:
+            if e.kind not in WAKE_KINDS:
+                raise
+            if waited_since is None:
+                waited_since = time.time()
+                print("Starting the model on Kaggle (usually 2-5 minutes, longer if Kaggle has a GPU queue)... Ctrl-C to stop waiting.", file=sys.stderr, flush=True)
+        # Poll the free status endpoint until the model is up, then retry the request.
+        while time.time() - waited_since < WAIT_LIMIT:
+            time.sleep(15)
+            try:
+                p = phase(url, key)
+            except (urllib.error.URLError, ValueError):
+                continue
+            if sys.stderr.isatty():
+                print(f"\r  waiting... {int(time.time() - waited_since)}s ({p})   ", end="", file=sys.stderr, flush=True)
+            if p in ("ready", "off"):
+                break  # ready: retry now; off: retrying restarts it
+        else:
+            raise GatewayError("the model did not come up within 50 minutes; try again later")
+        if sys.stderr.isatty():
+            print(file=sys.stderr)
 
 
 def complete(url, key, messages, args, out=sys.stdout):
     """Send messages, print the reply as it arrives, return the full reply text."""
     stream = not args.no_stream
-    resp = request(url, key, messages, args, stream)
+    resp = send(url, key, messages, args, stream)
     if not stream:
         data = json.loads(resp.read().decode())
         text = data["choices"][0]["message"].get("content") or ""

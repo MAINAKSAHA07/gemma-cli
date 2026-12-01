@@ -5,6 +5,8 @@
   gemma-admin revoke alice
   gemma-admin list
   gemma-admin usage [--days 7]
+  gemma-admin status           # Kaggle session phase + weekly GPU quota
+  gemma-admin up | down        # start / stop the Kaggle session by hand
 
 Needs GEMMA_API_URL and GEMMA_ADMIN_KEY in the environment.
 """
@@ -55,6 +57,9 @@ def main():
     sub.add_parser("list")
     u = sub.add_parser("usage")
     u.add_argument("--days", type=int, default=7)
+    sub.add_parser("status")
+    sub.add_parser("up")
+    sub.add_parser("down")
     a = p.parse_args()
 
     if a.cmd == "add":
@@ -71,15 +76,31 @@ def main():
         print(f"{len(users)} user(s)")
     elif a.cmd == "usage":
         r = call("GET", f"/admin/usage?days={a.days}")
-        rows = r["usage"]
         print(f"Last {r['days']} day(s)")
-        print(f"{'user':<16}{'reqs':>6}{'errors':>8}{'in tok':>10}{'out tok':>10}{'aistudio':>10}{'openrtr':>9}")
-        for x in rows:
-            print(f"{x['user']:<16}{x['requests']:>6}{x['errors']:>8}{x['prompt_tokens']:>10}"
-                  f"{x['completion_tokens']:>10}{x['aistudio']:>10}{x['openrouter']:>9}")
-        if not rows:
+        print(f"{'user':<16}{'reqs':>6}{'errors':>8}{'in tok':>10}{'out tok':>10}")
+        for x in r["users"]:
+            print(f"{x['user']:<16}{x['requests']:>6}{x['errors']:>8}{x['prompt_tokens']:>10}{x['completion_tokens']:>10}")
+        if not r["users"]:
             print("(no requests)")
-
+    elif a.cmd == "status":
+        r = call("GET", "/admin/session")
+        s, q = r["session"], r["quota"]
+        ts = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ms else "-"
+        print(f"Session:        {s['phase']}" + (" (stop requested)" if s["stop_requested"] else ""))
+        print(f"Started:        {ts(s['since'])}")
+        print(f"Last heartbeat: {ts(s['last_heartbeat'])}")
+        print(f"Last request:   {ts(s['last_request'])}")
+        if "error" in q:
+            print(f"GPU quota:      unavailable ({q['error']})")
+        else:
+            print(f"GPU quota:      {q['usedHours']:.1f} of {q['allowedHours']:.0f} h used this week "
+                  f"(gateway stops starting sessions at {r['weekly_limit_hours']} h)")
+    elif a.cmd == "up":
+        r = call("POST", "/admin/session/start", {})
+        print("Starting a Kaggle session (2-5 minutes)." if r.get("started") else f"Already {r['session']['phase']}.")
+    elif a.cmd == "down":
+        r = call("POST", "/admin/session/stop", {})
+        print(f"Stop requested (session was {r['phase']}); it shuts down within ~30 s." if r["phase"] != "off" else "No session running.")
 
 if __name__ == "__main__":
     main()
