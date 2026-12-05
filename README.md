@@ -26,7 +26,7 @@ gemma chat                 # multi-turn; /reset clears history, /exit quits
 gemma --no-stream -t 0.2 "Give me a regex for ISO dates"
 ```
 
-Limits: 5 requests per minute and 50 per day per person; the gateway tells you
+Limits: 5 requests per minute per person (no personal daily cap); the gateway tells you
 when a limit resets. The model runs on free Kaggle GPUs and sleeps after 30 idle
 minutes, so the first request after a quiet spell prints "Starting the model on
 Kaggle..." and waits (usually 2-5 minutes) before answering.
